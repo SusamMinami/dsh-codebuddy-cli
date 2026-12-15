@@ -9,7 +9,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import type { CodeBuddyCredentialStore } from './auth.ts'
+import { CodeBuddyCredentialStore } from './auth.ts'
 import type { CodeBuddyUpstreamClient } from './upstream.ts'
 import type { AccountStore, AccountSummary } from './account-store.ts'
 import type { TraeAccountIntegration } from './trae-integration.ts'
@@ -27,6 +27,7 @@ import {
   CODEBUDDY_DOCK_PREFERENCE_PATH,
   CODEBUDDY_MODELS_PATH,
   CODEBUDDY_STATUS_PATH,
+  CODEBUDDY_PROVIDER_ID,
   CODEBUDDY_LOGIN_START_PATH,
   CODEBUDDY_LOGIN_POLL_PATH,
   CODEBUDDY_SWITCH_ACCOUNT_PATH,
@@ -94,7 +95,7 @@ export interface CodeBuddyStatusRouteOptions {
    * existing credit-only wiring keeps working; the import route requires it
    * and answers 501 without it, rather than storing an unprobed credential.
    */
-  client: Pick<CodeBuddyUpstreamClient, 'fetchCredits'> & Partial<Pick<CodeBuddyUpstreamClient, 'fetchModels'>>
+  client: Pick<CodeBuddyUpstreamClient, 'fetchCredits'> & Partial<Pick<CodeBuddyUpstreamClient, 'fetchModels' | 'refreshToken'>>
   /** Official-usage fetch for credit statistics (optional; absent disables the panel). */
   fetchUsage?: (credential: import('./auth.ts').CodeBuddyCredential) => Promise<import('./upstream.ts').CodeBuddyUsageStats>
   /** Resolve the current model catalog for free/badge display. */
@@ -551,6 +552,7 @@ export function codeBuddyStatusHandler(
   deps: CodeBuddyStatusRouteOptions,
   creditsCache?: { entry?: CreditsCacheEntry },
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  const modelCatalogs = new Map<string, { at: number; models: readonly CodeBuddyModelInfo[] }>()
   return async (req, res) => {
     if (req.method !== 'GET') {
       json(res, 405, { error: 'method not allowed' })
@@ -561,6 +563,42 @@ export function codeBuddyStatusHandler(
       return
     }
     try {
+      const query = new URL(req.url ?? CODEBUDDY_STATUS_PATH, 'http://localhost').searchParams
+      if (query.has('account')) {
+        const id = query.get('account')!
+        const account = (await deps.accountStore?.read())?.accounts[id]
+        if (!account || query.get('provider') !== (account.provider ?? CODEBUDDY_PROVIDER_ID)) {
+          json(res, 404, { error: 'model-account-unavailable' })
+          return
+        }
+        if (account.provider === 'trae') {
+          if (!deps.trae) { json(res, 404, { error: 'model-account-unavailable' }); return }
+          json(res, 200, await deps.trae.status(id))
+          return
+        }
+        const store = new CodeBuddyCredentialStore({
+          accountStore: deps.accountStore!, accountId: id,
+          refresh: credential => {
+            if (!deps.client.refreshToken) throw new Error('Token refresh unavailable')
+            return deps.client.refreshToken(credential)
+          },
+        })
+        let cached = modelCatalogs.get(id)
+        if ((!cached || Date.now() - cached.at >= 300_000) && deps.client.fetchModels) {
+          try {
+            const models = await deps.client.fetchModels(await store.resolve())
+            cached = { at: Date.now(), models }
+            modelCatalogs.set(id, cached)
+          } catch { /* A catalog failure must not hide the balance. */ }
+        }
+        const { accountStore: _accounts, refreshModels: _refresh, ...scoped } = deps
+        const status = await codeBuddyWebStatus({
+          ...scoped, store, models: () => cached?.models ?? [],
+          modelsLoaded: () => cached !== undefined,
+        }, creditsCache)
+        json(res, 200, status)
+        return
+      }
       const status = await codeBuddyWebStatus(deps, creditsCache)
       json(res, 200, await withAccounts(deps, status))
     } catch (error: unknown) {

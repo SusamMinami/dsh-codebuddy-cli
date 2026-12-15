@@ -9,6 +9,8 @@
 import { CODEBUDDY_PROVIDER_ID, CODEBUDDY_DOCK_SEGMENTS } from '../status-paths.ts'
 import type { CodeBuddyWebRateMap } from '../status-paths.ts'
 import type { CodeBuddyCreditKey } from './locales.ts'
+import { parseAccountModelId } from '../account-model-route.ts'
+import { CODEBUDDY_STATUS_PATH } from '../status-paths.ts'
 
 /**
  * A segment name from the wire contract.
@@ -129,16 +131,39 @@ export function currentModelSelection(
 }
 
 /**
- * Whether the session's current selection belongs to this plugin's provider.
+ * Whether the current selection belongs to either account provider in this plugin.
  *
  * The dock itself is *not* gated on this (the line stays mounted for every
  * provider so the composer never loses a row); this only decides whether the
- * CodeBuddy-specific work happens: fetching/polling the plugin's status route
+ * Account billing work happens: fetching/polling the plugin's status route
  * and resolving a credits multiplier. False while the projection is missing or
- * carries no selection at all.
+ * carries no selection at all. The historical function name remains compatible.
  */
 export function isCodeBuddySelection(selection: CodeBuddyModelSelectionProjection | undefined): boolean {
-  return currentModelSelection(selection)?.provider === CODEBUDDY_PROVIDER_ID
+  const provider = currentModelSelection(selection)?.provider
+  return provider === CODEBUDDY_PROVIDER_ID || provider === 'trae'
+}
+
+/** Qualified selections query their owner; old sessions retain active-account semantics. */
+export function dockStatusPath(selection: CodeBuddyModelSelectionProjection | undefined): string | null {
+  const current = currentModelSelection(selection)
+  if (!current || !isCodeBuddySelection(selection)) return null
+  try {
+    const route = parseAccountModelId(current.model)
+    return route
+      ? `${CODEBUDDY_STATUS_PATH}?account=${encodeURIComponent(route.account)}&provider=${encodeURIComponent(current.provider)}`
+      : CODEBUDDY_STATUS_PATH
+  } catch { return null }
+}
+
+/** Never render a balance fetched for a different selection, even before effects run. */
+export function dockLoadForPath(current: string | null, loaded: string | null, load: CodeBuddyDockLoad): CodeBuddyDockLoad {
+  if (current === null) return { phase: 'idle' }
+  return current === loaded ? load : { phase: 'loading' }
+}
+
+function rawModelId(model: string): string {
+  try { return parseAccountModelId(model)?.model ?? model } catch { return model }
 }
 
 /**
@@ -153,9 +178,10 @@ export function currentCodeBuddyRate(
 ): { rate: string; name: string | undefined } | null {
   const current = currentModelSelection(selection)
   if (current === null || !isCodeBuddySelection(selection)) return null
-  const rate = catalog?.rates[current.model]
+  const model = rawModelId(current.model)
+  const rate = catalog?.rates[model]
   if (rate === undefined) return null
-  return { rate, name: catalog?.names[current.model] }
+  return { rate, name: catalog?.names[model] }
 }
 
 /**
@@ -267,7 +293,7 @@ export function buildDockLine(
     segments.push({
       kind: 'copy',
       key: 'dockProvider',
-      params: { provider: codeBuddy ? CODEBUDDY_PROVIDER_LABEL : current.provider },
+      params: { provider: current.provider === 'trae' ? 'TRAE' : codeBuddy ? CODEBUDDY_PROVIDER_LABEL : current.provider },
     })
   }
   if (on('model')) {
@@ -276,7 +302,7 @@ export function buildDockLine(
       key: 'dockModel',
       // The catalog's display name reads better than the routing id, but only
       // this plugin's catalog is available here; a foreign model keeps its id.
-      params: { model: (codeBuddy ? status?.catalog?.names[current.model] : undefined) ?? current.model },
+      params: { model: (codeBuddy ? status?.catalog?.names[rawModelId(current.model)] : undefined) ?? rawModelId(current.model) },
     })
   }
   if (rate !== null && on('rate')) segments.push({ kind: 'text', text: rate.rate })

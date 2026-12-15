@@ -7,7 +7,8 @@
  *
  * The row is present by default whatever the session has selected: it names the
  * current provider and model, and for a CodeBuddy selection prefixes the
- * remaining credit and appends the model's billing multiplier. Loading,
+ * owning account's remaining credit and appends the model's billing multiplier.
+ * TRAE selections use their own account balance without a guessed multiplier. Loading,
  * signed-out and error states each have their own wording rather than
  * collapsing the row, so the composer's layout never shifts.
  *
@@ -26,7 +27,7 @@
  * plugin has no billing figures to show for it.
  */
 
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { UseProjection } from '@deepseek-ai/dsh-api-session-controller/client'
 import { CODEBUDDY_STATUS_PATH, CODEBUDDY_DOCK_SEGMENTS } from '../status-paths.ts'
@@ -35,6 +36,8 @@ import {
   buildDockLine,
   formatCreditTotal,
   isCodeBuddySelection,
+  dockStatusPath,
+  dockLoadForPath,
 } from './credit-line.ts'
 import type {
   CodeBuddyDockLoad,
@@ -349,7 +352,12 @@ function CreditDockBody({ selection, codeBuddy, useSession, t }: {
   t: CodeBuddyCreditDockInjected['t']
 }): React.ReactNode {
   const running = useSession(snapshot => snapshot.running)
-  const [load, setLoad] = useState<Load>({ phase: 'idle' })
+  const statusPath = dockStatusPath(selection)
+  const [loaded, setLoaded] = useState<{ path: string | null; load: Load }>({ path: null, load: { phase: 'idle' } })
+  const load = dockLoadForPath(statusPath, loaded.path, loaded.load)
+  const currentPath = useRef(statusPath)
+  currentPath.current = statusPath
+  const requestSequence = useRef(0)
   const [open, setOpen] = useState(false)
   const mounted = useRef(true)
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -396,37 +404,38 @@ function CreditDockBody({ selection, codeBuddy, useSession, t }: {
     return () => { live = false }
   }, [])
 
-  const refresh = async (): Promise<void> => {
+  const refresh = useCallback(async (): Promise<void> => {
+    if (statusPath === null) return
+    const sequence = ++requestSequence.current
+    const apply = (load: Load): void => {
+      if (mounted.current && currentPath.current === statusPath && sequence === requestSequence.current) {
+        setLoaded({ path: statusPath, load })
+      }
+    }
     try {
-      const response = await fetch(CODEBUDDY_STATUS_PATH, {
+      const response = await fetch(statusPath, {
         headers: { accept: 'application/json' },
         credentials: 'same-origin',
       })
       const value: unknown = await response.json().catch(() => undefined)
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      if (mounted.current) setLoad({ phase: 'ok', value: value as CodeBuddyWebStatus })
+      apply({ phase: 'ok', value: value as CodeBuddyWebStatus })
     } catch (error: unknown) {
-      if (mounted.current) {
-        setLoad({ phase: 'error', message: error instanceof Error ? error.message : t('requestFailed') })
-      }
+      apply({ phase: 'error', message: error instanceof Error ? error.message : t('requestFailed') })
     }
-  }
+  }, [statusPath, t])
 
-  // Credit is a CodeBuddy figure, so the status route is only asked while a
-  // CodeBuddy model is selected. Switching away tears the interval down, drops
-  // the now-meaningless answer back to `idle` and closes the details panel —
-  // the row itself stays, showing the new provider and model.
+  // The account-qualified status path follows the selected model's owner.
+  // Changing owner resets the read and invalidates late replies; foreign
+  // providers have no billing query or polling interval.
   useEffect(() => {
-    if (!codeBuddy) {
-      setLoad({ phase: 'idle' })
-      setOpen(false)
-      return
-    }
-    setLoad({ phase: 'loading' })
+    setOpen(false)
+    if (statusPath === null) return
+    setLoaded({ path: statusPath, load: { phase: 'loading' } })
     void refresh()
     const timer = window.setInterval(() => { void refresh() }, REFRESH_INTERVAL_MS)
-    return () => { window.clearInterval(timer) }
-  }, [codeBuddy])
+    return () => { window.clearInterval(timer); requestSequence.current++ }
+  }, [statusPath, refresh])
 
   // Credit is billed server-side when a model request completes, so the
   // moment a turn settles (running → idle) is exactly when the upstream
@@ -440,7 +449,7 @@ function CreditDockBody({ selection, codeBuddy, useSession, t }: {
       return () => { window.clearTimeout(timer) }
     }
     wasRunning.current = running
-  }, [running, codeBuddy])
+  }, [running, codeBuddy, refresh])
 
   // Outside click / Escape close while the panel is up (ContextMeter's pattern).
   useEffect(() => {

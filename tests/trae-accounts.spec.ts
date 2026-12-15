@@ -58,6 +58,11 @@ describe('TRAE accounts in the existing plugin', () => {
       expect((await service.selection()).choices.map(m => m.id)).toEqual(['model-two'])
       expect((await ctx.llm.listModels('trae')).map(m => m.id)).toEqual(['account:two:model-two'])
       expect((await service.status() as { credits: { total: number } }).credits.total).toBe(190)
+      expect(await service.status('one')).toMatchObject({ credits: { total: 90 },
+        catalog: { names: { 'model-one': 'one' } } })
+      expect((await accounts.read()).activeId).toBe('two')
+      expect((await service.selection()).choices.map(m => m.id)).toEqual(['model-two'])
+      expect(await service.status('removed')).toEqual({ status: 'signed-out' })
       expect((await service.stats()).summary.usageToday).toBeNull()
       expect(await service.checkIn('one')).toMatchObject({ status: 'already', message: '此设备今天已参与签到' })
       await service.checkIn('two')

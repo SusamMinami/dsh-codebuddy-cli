@@ -77,7 +77,7 @@ export interface TraeAccountIntegration {
   accountChanged(): Promise<void>
   login(): Promise<CodeBuddyWebAccount>
   webAccount(summary: AccountSummary): Promise<CodeBuddyWebAccount>
-  status(): Promise<CodeBuddyWebStatus>
+  status(accountId?: string): Promise<CodeBuddyWebStatus>
   selection(): Promise<CodeBuddyWebModelSelection>
   setModels(ids: readonly string[]): Promise<CodeBuddyWebModelSelection>
   checkIn(id: string): Promise<CodeBuddyCheckInOutcome>
@@ -304,16 +304,24 @@ export function applyTraeIntegration(ctx: Context, accounts: AccountStore): Trae
       await syncSelected()
       return selection()
     },
-    status: async () => {
-      await syncSelected()
-      if (selected?.provider !== 'trae') return { status: 'signed-out' }
-      const id = selected.id
-      const base = { status: 'signed-in' as const, nickname: selected.nickname ?? selected.uid,
-        domain: 'TRAE CN', source: 'dsh' as const, expiresAt: selected.expiresAtMs }
+    status: async accountId => {
+      const document = await accounts.read()
+      const id = accountId ?? document.activeId
+      const owner = id ? document.accounts[id] : undefined
+      if (!id || owner?.provider !== 'trae') return { status: 'signed-out' }
+      const base = { status: 'signed-in' as const, nickname: owner.nickname ?? owner.uid,
+        domain: 'TRAE CN', source: 'dsh' as const, expiresAt: owner.expiresAtMs }
       let models: CodeBuddyWebModelSelection | undefined
-      try { models = await selection() } catch { /* Balance remains independent of catalog availability. */ }
-      try { return { ...base, ...(models ? { selection: models } : { modelsUnavailable: true }), credits: await balance(id) } }
-      catch { return { ...base, ...(models ? { selection: models } : { modelsUnavailable: true }),
+      try {
+        await refresh(id)
+        const enabled = (await accounts.read()).accounts[id]?.enabledModels ?? null
+        models = { choices: (catalogs.get(id)?.rows ?? []).map(m => ({ id: m.id, name: m.name,
+          enabled: enabled === null || enabled.includes(m.id) })), restricted: enabled !== null, writable: true }
+      } catch { /* Balance remains independent of catalog availability. */ }
+      const names = Object.fromEntries((catalogs.get(id)?.rows ?? []).map(m => [m.id, m.name]))
+      const catalog = { rates: {}, names }
+      try { return { ...base, catalog, ...(models ? { selection: models } : { modelsUnavailable: true }), credits: await balance(id) } }
+      catch { return { ...base, catalog, ...(models ? { selection: models } : { modelsUnavailable: true }),
         creditsError: 'TRAE 积分读取失败，请重新登录或稍后刷新' } }
     },
     stats: async () => {

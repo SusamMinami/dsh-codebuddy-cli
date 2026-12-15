@@ -1,18 +1,8 @@
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { AccountStore, StoredAccount } from './account-store.ts'
-
-/** Account-qualified picker routes are stable when the management account changes. */
-export function accountModelId(account: string, model: string): string {
-  return `account:${encodeURIComponent(account)}:${encodeURIComponent(model)}`
-}
-export function parseAccountModelId(value: string): { account: string; model: string } | undefined {
-  if (!value.startsWith('account:')) return undefined
-  const match = /^account:([^:]+):([^:]+)$/.exec(value)
-  if (!match) throw new Error('Invalid account model route')
-  try { return { account: decodeURIComponent(match[1]!), model: decodeURIComponent(match[2]!) } }
-  catch { throw new Error('Invalid account model route') }
-}
+import { accountModelId, parseAccountModelId } from './account-model-route.ts'
+export { accountModelId, parseAccountModelId } from './account-model-route.ts'
 
 export interface AccountAdapterOptions {
   provider: 'codebuddy-cli' | 'trae'
