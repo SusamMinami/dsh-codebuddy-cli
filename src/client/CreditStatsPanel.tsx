@@ -526,16 +526,16 @@ type Load =
   | { phase: 'error'; message: string }
 
 /**
- * The credit-statistics panel. Fetches the aggregated document on mount,
- * exposes a manual refresh (POST refresh:true), and renders the summary,
+ * The credit-statistics panel. Fetches the current account on mount,
+ * delegates manual refresh to the shared header, and renders the summary,
  * trend chart, model breakdown and detail tabs — each with its own account
  * filter like the workbuddy-switch statistics page.
  */
-export function CreditStatsPanel({ accounts, onChanged, focusDetails = false, t }: {
+export function CreditStatsPanel({ accounts, onRefreshReady, focusDetails = false, t }: {
   /** Stored accounts (from the status document) for the detail account filter. */
   accounts: readonly CodeBuddyWebAccount[]
-  /** Ask the parent to refresh the status document (updates account credits). */
-  onChanged: () => void
+  /** Register this panel's refresh action with the shared header. */
+  onRefreshReady: (action: (() => Promise<void>) | undefined) => void
   focusDetails?: boolean
   t: CreditStatsPanelInjected['t']
 }): React.ReactNode {
@@ -561,17 +561,20 @@ export function CreditStatsPanel({ accounts, onChanged, focusDetails = false, t 
     try {
       const value = await requestCreditStats(refresh)
       if (mounted.current) setLoad({ phase: 'ok', value })
-      if (refresh) onChanged()
     } catch (error: unknown) {
       if (mounted.current) {
         setLoad({ phase: 'error', message: error instanceof Error ? error.message : t('requestFailed') })
       }
     }
-  }, [onChanged, t])
+  }, [t])
 
   useEffect(() => {
     void fetchStats(false)
   }, [fetchStats])
+  useEffect(() => {
+    onRefreshReady(() => fetchStats(true))
+    return () => { onRefreshReady(undefined) }
+  }, [fetchStats, onRefreshReady])
 
   const status = load.phase === 'ok' ? load.value : undefined
   useEffect(() => {
@@ -654,15 +657,11 @@ export function CreditStatsPanel({ accounts, onChanged, focusDetails = false, t 
     <div>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
         <p className={css.bodyText} style={{ margin: 0 }}>{t('statsHeading')}</p>
-        <button type="button" className={css.choiceSave} disabled={load.phase === 'loading'} onClick={() => { void fetchStats(true) }}>
-          {load.phase === 'loading' ? t('statsRefreshing') : t('statsRefresh')}
-        </button>
       </div>
 
       {load.phase === 'error' ? (
         <div className={cx(css.statsAlert, css.statsAlertError)}>
           <span>{t('statsLoadFailed')}: {load.message}</span>
-          <button type="button" className={css.refresh} style={{ padding: '2px 8px' }} onClick={() => { void fetchStats(true) }}>{t('statsRetry')}</button>
         </div>
       ) : null}
 

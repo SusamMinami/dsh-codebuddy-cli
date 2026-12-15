@@ -18,6 +18,7 @@ import type { AccountStore, AccountSummary, StoredAccount } from './account-stor
 import type { TraePreferences } from './trae-contract.ts'
 import type { CodeBuddyWebAccount, CodeBuddyWebCredits, CodeBuddyWebStatus, CodeBuddyWebModelSelection, CodeBuddyCheckInOutcome, CodeBuddyCreditStats } from './status-paths.ts'
 import { createDailyCheckin, beijingDay, accountKey, type DailyState } from './trae-checkin.ts'
+import { AccountModelAdapter } from './account-adapter.ts'
 
 async function readJson<T>(path: string): Promise<T | undefined> {
   try { return JSON.parse(await readFile(path, 'utf8')) as T }
@@ -231,13 +232,49 @@ export function applyTraeIntegration(ctx: Context, accounts: AccountStore): Trae
     return current(id)
   }
   const shim = createTraeShim({ catalog, client: new TraeSoloUpstreamClient({ credential, identity }) })
-  ctx.effect(() => () => { shutdown.abort(); void shim.close() })
+  const accountShims = new Set<ReturnType<typeof createTraeShim>>()
+  const accountAdapters = new Map<string, ReturnType<typeof createTraeAdapter>>()
+  const pendingAdapters = new Map<string, Promise<ReturnType<typeof createTraeAdapter>>>()
+  const adapterFor = async (id: string) => {
+    if (shutdown.signal.aborted) throw new Error('Plugin stopped')
+    let pending = pendingAdapters.get(id)
+    if (!pending) {
+      pending = (async () => {
+        const ownCatalog = new TraeCatalog('cn')
+        ownCatalog.current = () => catalogs.get(id)?.rows ?? []
+        const ownShim = createTraeShim({ catalog: ownCatalog,
+          client: new TraeSoloUpstreamClient({ credential: () => current(id), identity }) })
+        accountShims.add(ownShim)
+        await ownShim.ready
+        if (shutdown.signal.aborted) throw new Error('Plugin stopped')
+        const own = createTraeAdapter({ shim: ownShim, catalog: ownCatalog, displayName: 'TRAE',
+          resolveAttachments: () => ctx.get('attachments') })
+        accountAdapters.set(id, own)
+        return own
+      })()
+      pendingAdapters.set(id, pending)
+      pending.catch(() => { pendingAdapters.delete(id) })
+    }
+    const own = await pending
+    await refresh(id)
+    return own.adapter
+  }
+  ctx.effect(() => () => {
+    shutdown.abort(); void shim.close()
+    for (const ownShim of accountShims) void ownShim.close()
+  })
   const ready = shim.ready.then(async () => {
     if (shutdown.signal.aborted) return
     const adapter = createTraeAdapter({ shim, catalog, displayName: 'TRAE',
       resolveAttachments: () => ctx.get('attachments') })
-    invalidate = createTraeModelInvalidator(adapter, () => { ctx.emit('llm/models-updated', 'trae') })
-    const release = ctx.llm.registerAdapter(['trae'], adapter.adapter)
+    invalidate = () => {
+      adapter.invalidate()
+      for (const own of accountAdapters.values()) own.invalidate()
+      ctx.emit('llm/models-updated', 'trae')
+    }
+    const release = ctx.llm.registerAdapter(['trae'], new AccountModelAdapter({
+      provider: 'trae', accounts, adapterFor, fallback: adapter.adapter,
+    }))
     const directory = ctx.llm.registerConfigurableProviders([{ provider: 'trae', displayName: 'TRAE',
       settingsNs: 'llm-codebuddy-cli' as SettingsNamespace, settingsPath: [], declared: false }])
     ctx.effect(() => () => { release(); directory() })

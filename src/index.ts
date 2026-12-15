@@ -27,6 +27,7 @@ import { CodeBuddyContextWindowStore } from './context-window-store.ts'
 import { isAutoCheckInDue, localDateKey, runAutoCheckIn } from './auto-check-in.ts'
 import { applyTraeIntegration } from './trae-integration.ts'
 import { beijingDay } from './trae-checkin.ts'
+import { createCodeBuddyAccounts } from './codebuddy-accounts.ts'
 
 export { CODEBUDDY_PROVIDER, CODEBUDDY_STREAM_IDLE_TIMEOUT_MS, createCodeBuddyAdapter, type CodeBuddyAdapter } from './adapter.ts'
 export {
@@ -646,7 +647,11 @@ const modelContextOverrides = (): Readonly<Record<string, number>> | undefined =
         let releaseAdapter: (() => void) | undefined
         let releaseDirectory: (() => void) | undefined
         try {
-          releaseAdapter = ctx.llm.registerAdapter([CODEBUDDY_PROVIDER], codebuddy.adapter)
+          releaseAdapter = ctx.llm.registerAdapter([CODEBUDDY_PROVIDER], createCodeBuddyAccounts(ctx, accountStore, {
+            shim, store, catalog, enabledModels: () => current().enabledModels,
+            contextWindows: () => contextWindowStore.get(),
+            modelOverrides: modelContextOverrides, resolveAttachments: () => ctx.get('attachments'),
+          }, codebuddy))
           releaseDirectory = ctx.llm.registerConfigurableProviders([{
             provider: CODEBUDDY_PROVIDER,
             displayName: 'CodeBuddy',

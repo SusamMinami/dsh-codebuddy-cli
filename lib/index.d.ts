@@ -504,6 +504,8 @@ interface CodeBuddyAuthStatus {
 }
 /** Constructor options; only {@link refresh} is required. */
 interface CodeBuddyStoreOptions {
+  /** Bind a runtime route to one saved account without changing activeId. */
+  accountId?: string;
   /** Explicit CLI auth-file path, overriding env and platform defaults. */
   cliPath?: string;
   /** Explicit plugin-owned copy path, defaulting under `$DSH_HOME`. */
@@ -554,6 +556,7 @@ declare class CodeBuddyCredentialStore {
   private cliPathOverride;
   private inflight;
   private readonly accountStore;
+  private readonly accountId;
   constructor(options: CodeBuddyStoreOptions);
   /**
    * Configuration precedence for the CLI file: the plugin's configured path,

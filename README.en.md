@@ -5,6 +5,10 @@ selector, shares the original auto-check-in preference, and shows models and
 credit statistics for the active account only. “View all packages” opens the
 existing credit-detail tab. See [LOCAL-CHANGES](./LOCAL-CHANGES.md) for the current
 DSH 0.3.0-rc.2 installation contract; upstream documentation below is historical.
+The conversation picker combines selected models from every saved account and
+labels their owner. Requests use that owner's credential without switching the
+management account. Statistics use the shared header refresh; long model names
+have a full-name hover hint, and completed batch check-in uses a short label.
 
 [中文](./README.md) | English
 

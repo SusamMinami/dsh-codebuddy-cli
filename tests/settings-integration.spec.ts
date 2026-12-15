@@ -7,6 +7,7 @@ import LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { SettingsNamespace } from '@deepseek-ai/dsh-settings'
 import * as CodeBuddy from '../src/index.ts'
 import { AccountStore } from '../src/account-store.ts'
+import { parseAccountModelId } from '../src/account-adapter.ts'
 
 async function seedLiveAccount(): Promise<void> {
   await new AccountStore().add({ id: 'live-test', uid: 'test-user', domain: 'www.codebuddy.cn',
@@ -83,7 +84,10 @@ describe('CodeBuddy Host settings integration', () => {
 
     const models = await ctx.llm.listModels('codebuddy-cli')
     await vi.waitFor(async () => { expect((await ctx.llm.listModels('codebuddy-cli')).length).toBeGreaterThan(0) })
-    const liveModels = await ctx.llm.listModels('codebuddy-cli')
+    const liveModels = (await ctx.llm.listModels('codebuddy-cli')).map(model => ({
+      ...model, id: parseAccountModelId(model.id)!.model,
+      name: model.name.replace(/ · test-user$/, ''),
+    }))
     expect(liveModels.map(model => model.id)).toContain('auto')
     expect(liveModels.map(model => model.id)).toContain('deepseek-v4-pro')
     // The fallback catalog tracks the live `cli` roster, including the newer
@@ -151,7 +155,7 @@ describe('CodeBuddy Host settings integration', () => {
     // A stored selection narrows the picker, live — no re-registration.
     await ctx.settings.update(CodeBuddy.CODEBUDDY_SETTINGS_NS, { enabledModels: ['glm-5.3', 'hy4-preview'] })
     const after = await ctx.llm.listModels('codebuddy-cli')
-    expect(after.map(model => model.id)).toEqual(['hy4-preview', 'glm-5.3'])
+    expect(after.map(model => parseAccountModelId(model.id)!.model)).toEqual(['hy4-preview', 'glm-5.3'])
 
     // Dispatch is unaffected: a session pinned to a de-selected model still
     // resolves, so unchecking a model never breaks work already in flight.

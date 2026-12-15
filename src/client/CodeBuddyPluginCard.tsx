@@ -419,7 +419,7 @@ function ModelSelection({ selection, contextWindows, onSaved, emptyMeansAll = tr
                 disabled={disabled}
                 onChange={() => { toggle(choice.id) }}
               />
-              <span className={css.choiceName}>{choice.name}</span>
+              <span className={css.choiceName} title={choice.name}>{choice.name}</span>
             </label>
             <span className={css.choiceMeta}>
               {choice.badges?.map(badge => (
@@ -730,6 +730,10 @@ export function CodeBuddyConfigBody({ t }: { t: CodeBuddyPluginCardInjected['t']
   const [busy, setBusy] = useState(false)
   const mounted = useRef(true)
   const requestSequence = useRef(0)
+  const statsRefresh = useRef<(() => Promise<void>) | undefined>(undefined)
+  const registerStatsRefresh = useCallback((action: (() => Promise<void>) | undefined): void => {
+    statsRefresh.current = action
+  }, [])
 
   useEffect(() => {
     mounted.current = true
@@ -798,6 +802,7 @@ export function CodeBuddyConfigBody({ t }: { t: CodeBuddyPluginCardInjected['t']
   const manualRefresh = async (): Promise<void> => {
     setBusy(true)
     try {
+      if (tab === 'stats') await statsRefresh.current?.()
       await refresh()
     } finally {
       if (mounted.current) setBusy(false)
@@ -908,7 +913,7 @@ export function CodeBuddyConfigBody({ t }: { t: CodeBuddyPluginCardInjected['t']
                     focusDetails={focusDetails}
                     key={accounts.find(a => a.active)?.id ?? 'signed-out'}
                     accounts={accounts.filter(a => a.active)}
-                    onChanged={handleChanged}
+                    onRefreshReady={registerStatsRefresh}
                     t={t as unknown as import('./CreditStatsPanel.tsx').CreditStatsPanelInjected['t']}
                   />
                 </div>
