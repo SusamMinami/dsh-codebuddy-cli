@@ -21,10 +21,19 @@ import { startOAuthLogin, pollOAuthLogin } from './oauth.ts'
 import { ensureClientIdentity } from './upstream.ts'
 import { installSettingsSectionCompat, resolveSettingsNamespaceCompat } from './settings-compat.ts'
 import { CODEBUDDY_DOCK_SEGMENTS } from './status-paths.ts'
-import type { CodeBuddyDockSegment } from './status-paths.ts'
+import type { CodeBuddyAutoCheckIn, CodeBuddyAutoCheckInPatch, CodeBuddyDockSegment } from './status-paths.ts'
 import type { CodeBuddyEntrySwitches } from './status-paths.ts'
+import { CodeBuddyContextWindowStore } from './context-window-store.ts'
+import { isAutoCheckInDue, localDateKey, runAutoCheckIn } from './auto-check-in.ts'
+import { applyTraeIntegration } from './trae-integration.ts'
+import { beijingDay } from './trae-checkin.ts'
 
 export { CODEBUDDY_PROVIDER, CODEBUDDY_STREAM_IDLE_TIMEOUT_MS, createCodeBuddyAdapter, type CodeBuddyAdapter } from './adapter.ts'
+export {
+  CodeBuddyContextWindowStore,
+  CODEBUDDY_CONTEXT_WINDOWS_FILENAME,
+  codebuddyContextWindowsPath,
+} from './context-window-store.ts'
 export { createCodeBuddyShim, type CodeBuddyShim } from './shim.ts'
 export {
   FALLBACK_CODEBUDDY_MODELS,
@@ -182,6 +191,29 @@ export interface Config {  /** Explicit CodeBuddy CLI auth-file path, overriding
   showSidebarPanel?: boolean
   /** Whether the Plugins page shows the bundle/row configuration for this plugin. */
   showPluginsConfig?: boolean
+  /**
+   * Per-model overrides merged on top of the live CodeBuddy catalog.
+   *
+   * The Host's model page persists only fields the schema declares, so a
+   * narrower `contextWindow` lives here (issue #19). A value above the
+   * catalog length is never applied: the upstream route rejects the extra
+   * tokens, and advertising them would only make the harness plan a window it
+   * cannot serve (see `downwardContextWindow`). The card's own editor writes
+   * the local cap file instead; a config value wins over that file.
+   */
+  modelOverrides?: Record<string, { contextWindow?: number }>
+  /**
+   * Whether the host signs every stored account in once per day.
+   *
+   * Stored in the settings document rather than the card so the schedule
+   * survives a restart and stays editable outside the card. The scheduler runs
+   * only while DSH is up; a launch that misses the configured minute catches up
+   * on the next launch of the same day.
+   */
+  autoCheckIn?: boolean
+  /** Local wall-clock `HH:mm` for that daily check-in. */
+  autoCheckInTime?: string
+
 }
 
 /**
@@ -245,6 +277,21 @@ export const Config: z<Config> = z.object({
     .description('Show the CodeBuddy CLI configuration on the Plugins page')
     .default(true)
     .volatile(),
+  modelOverrides: z.dict(z.object({
+    contextWindow: z.number().min(1).step(1)
+      .description('Context length the harness plans for this model; values at or above the catalog length are ignored'),
+  }))
+    .description('Per-model overrides merged over the live catalog (like dsh-llm-deepseek modelOverrides)')
+    .default({})
+    .volatile(),
+  autoCheckIn: z.boolean()
+    .description('Check in every stored CodeBuddy account once per day while DSH is running')
+    .default(false)
+    .volatile(),
+  autoCheckInTime: z.string()
+    .description('Local HH:mm time of that daily auto check-in')
+    .default('09:00')
+    .volatile(),
 }) as unknown as z<Config>
 
 /**
@@ -257,14 +304,26 @@ export function apply(ctx: Context, rawConfig: Config): void {
   const config = unwrapConfig(rawConfig)
   const client = new CodeBuddyUpstreamClient()
   const accountStore = new AccountStore()
+  const trae = applyTraeIntegration(ctx, accountStore)
   const store = new CodeBuddyCredentialStore({
     ...config.authFile === undefined ? {} : { cliPath: config.authFile },
     refresh: credential => client.refreshToken(credential),
     accountStore,
   })
   const catalog = new CodeBuddyCatalog()
+  catalog.set([])
   const shim = createCodeBuddyShim({ store, client, catalog, logger: ctx.logger })
-
+  // Per-model local context caps live beside the account store under `$DSH_HOME`,
+  // not in the settings document: they are a live-read narrowing the adapter
+  // applies per `getModels()` call, and the settings schema has no array-of-object
+  // field that could carry them without exposing them to the generated form.
+  const contextWindowStore = new CodeBuddyContextWindowStore()
+  /**
+   * Rebuild the provider snapshot so a fresh cap reaches the picker and the
+   * compaction thresholds without waiting for a restart. Assigned once the
+   * shim holds its port (the adapter cannot exist before that).
+   */
+  let refreshProvider: (() => void) | undefined
   // The authoritative configuration read. The settings document is the source
   // of truth once it exists, so read the live section on every call rather than
   // keeping the value DSH passed at startup: a live edit would otherwise keep
@@ -278,7 +337,23 @@ export function apply(ctx: Context, rawConfig: Config): void {
     return unwrapConfig(descriptor.value)
   }
   let current = (): Config => readLiveConfig()
-  const enabledModels = (): readonly string[] | undefined => current().enabledModels
+  let accountModels: readonly string[] | null | undefined
+  const enabledModels = (): readonly string[] | undefined => accountModels ?? current().enabledModels
+
+/**
+ * `contextWindow` values from the `modelOverrides` config, flattened for the
+ * adapter. Read live for the same reason as {@link enabledModels}.
+ */
+const modelContextOverrides = (): Readonly<Record<string, number>> | undefined => {
+  const overrides = current().modelOverrides
+  if (overrides === undefined) return undefined
+  const caps: Record<string, number> = {}
+  for (const [model, value] of Object.entries(overrides)) {
+    const cap = value?.contextWindow
+    if (cap !== undefined && Number.isSafeInteger(cap) && cap > 0) caps[model] = cap
+  }
+  return Object.keys(caps).length === 0 ? undefined : caps
+}
 
   /**
    * Persist a model selection into this plugin's settings section.
@@ -291,7 +366,13 @@ export function apply(ctx: Context, rawConfig: Config): void {
   const setEnabledModels = async (ids: readonly string[]): Promise<boolean> => {
     const settings = ctx.get('settings')
     if (settings === undefined) return false
-    await settings.update(settingsCompatNamespace(ctx), { enabledModels: [...ids] })
+    const doc = await accountStore.read()
+    if (doc.activeId) {
+      await accountStore.setModels(doc.activeId, [...ids])
+      accountModels = [...ids]
+      refreshProvider?.()
+      ctx.emit('llm/models-updated', CODEBUDDY_PROVIDER)
+    } else await settings.update(settingsCompatNamespace(ctx), { enabledModels: [...ids] })
     return true
   }
 
@@ -372,18 +453,106 @@ export function apply(ctx: Context, rawConfig: Config): void {
 
   // Same-origin status route backing the Plugin-configuration card; the
   // webServer service is optional (a headless profile serves no browser).
+  const autoCheckIn = (): CodeBuddyAutoCheckIn => {
+    const stored = current()
+    return { enabled: stored.autoCheckIn === true, time: stored.autoCheckInTime ?? '09:00' }
+  }
+
+  /**
+   * Persist one optional field of the auto-check-in preference.
+   *
+   * Writing only the fields the caller sent keeps a toggle from resetting the
+   * time and a time edit from turning the schedule on. An invalid time is
+   * refused here as well as at the route, because the settings document can be
+   * edited outside the card.
+   */
+  const setAutoCheckIn = async (patch: CodeBuddyAutoCheckInPatch): Promise<boolean> => {
+    const settings = ctx.get('settings')
+    if (settings === undefined) return false
+    if (patch.time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/u.test(patch.time)) return false
+    const update: Record<string, unknown> = {}
+    if (patch.enabled !== undefined) update['autoCheckIn'] = patch.enabled
+    if (patch.time !== undefined) update['autoCheckInTime'] = patch.time
+    if (Object.keys(update).length === 0) return false
+    await settings.update(settingsCompatNamespace(ctx), update)
+    return true
+  }
+
+  /**
+   * Fetch the upstream model roster once, coalescing concurrent callers.
+   *
+   * The response replaces the catalog, flips `catalog.loaded`, and refreshes the
+   * adapter snapshot. A failure leaves the catalog unloaded: the card then hides
+   * the model section instead of offering the built-in fallback roster, and the
+   * next status read retries here.
+   */
+  let refreshingModels: Promise<void> | undefined
+  const refreshModelsNow = (): Promise<void> => {
+    if (refreshingModels !== undefined) return refreshingModels
+    refreshingModels = (async () => {
+      try {
+        const credential = await store.current()
+        if (credential === undefined) return
+        const models = await client.fetchModels(credential)
+        const latest = await store.current()
+        if (!latest || latest.uid !== credential.uid || latest.accessToken !== credential.accessToken) return
+        catalog.set([...models])
+        refreshProvider?.()
+      } catch (error: unknown) {
+        ctx.logger.warn(
+          'dsh-codebuddy-cli: model catalog unavailable; the model section stays hidden until a later refresh succeeds',
+          error,
+        )
+      } finally {
+        refreshingModels = undefined
+      }
+    })()
+    return refreshingModels
+  }
+
+  const accountChanged = async () => {
+    catalog.set([])
+    refreshProvider?.()
+    ctx.emit('llm/models-updated', CODEBUDDY_PROVIDER)
+    const doc = await accountStore.read()
+    accountModels = doc.activeId ? doc.accounts[doc.activeId]?.enabledModels : undefined
+    await trae.accountChanged()
+    // A previous account's in-flight fetch must finish before loading the new one.
+    await refreshingModels
+    if (!trae.active()) await refreshModelsNow()
+  }
+
   ctx.inject(['webServer'], webCtx => registerCodeBuddyStatusRoute(webCtx, {
+    trae,
+    accountChanged,
     store,
     client,
     models: () => catalog.current(),
+    // The card hides the roster until an upstream answer replaces the built-in
+    // list; the status read also retries that fetch, so a transient failure
+    // recovers without a restart (issue #18).
+    modelsLoaded: () => catalog.current().length > 0,
+    refreshModels: refreshModelsNow,
     enabledModels,
     setEnabledModels,
     showDockOnOtherProviders,
     setShowDockOnOtherProviders,
     dockSegments,
     setDockSegments,
+    // Read live: the adapter's `getModels` is the surface both the picker and
+    // the compaction thresholds go through, so a stored cap applies on the next
+    // read without re-registering anything.
+    contextWindows: () => contextWindowStore.get(),
+    contextWindowOverrides: modelContextOverrides,
+    setContextWindow: async (model, window) => {
+      const limits = await contextWindowStore.set(model, window)
+      refreshProvider?.()
+      return limits
+    },
     entrySwitches,
     setEntrySwitches,
+    autoCheckIn,
+    setAutoCheckIn,
     settingsWritable: () => ctx.get('settings') !== undefined,
     checkIn: credential => client.checkIn(credential),
     refreshToken: credential => client.refreshToken(credential),
@@ -413,11 +582,53 @@ export function apply(ctx: Context, rawConfig: Config): void {
     void clearHostHeartbeat()
   })
 
+  /**
+   * One-minute scheduler tick for the daily auto check-in.
+   *
+   * A minute is fine-grained enough for a wall-clock preference and cheap
+   * enough to leave running: the tick is a config read that returns immediately
+   * unless the day guard says "not yet". The day guard lives in memory, so a
+   * launch after the configured time catches up, while a failing upstream is
+   * not retried every minute all day.
+   */
+  let lastAutoCheckInDate: string | undefined
+  let autoCheckInBusy = false
+  const runScheduledCheckIn = async (): Promise<void> => {
+    await trae.ready
+    if (stopped || autoCheckInBusy) return
+    const preference = autoCheckIn()
+    if (!isAutoCheckInDue(preference, new Date(), lastAutoCheckInDate)) return
+    lastAutoCheckInDate = localDateKey()
+    autoCheckInBusy = true
+    try {
+      const run = await runAutoCheckIn({ accountStore, checkIn: credential => client.checkIn(credential),
+        dateFor: (summary, now) => summary.provider === 'trae' ? beijingDay(now.getTime()) : localDateKey(now),
+        checkInAccount: async summary => {
+          if (summary.provider === 'trae') return trae.checkIn(summary.id)
+          const token = await accountStore.credentialFor(summary.id)
+          if (!token) throw new Error('Account not found')
+          return client.checkIn(token)
+        } })
+      if (run.attempted > 0) {
+        ctx.logger.info(
+          'dsh-codebuddy-cli: scheduled check-in:'
+          + ` ${run.ok} new, ${run.already} already, ${run.failed} failed, ${run.skipped} skipped`,
+        )
+      }
+    } catch (error: unknown) {
+      ctx.logger.warn('dsh-codebuddy-cli: scheduled check-in failed', error)
+    } finally {
+      autoCheckInBusy = false
+    }
+  }
+  const autoCheckInTimer = setInterval(() => { void runScheduledCheckIn() }, 60_000)
+  ctx.effect(() => () => { clearInterval(autoCheckInTimer) })
+  void runScheduledCheckIn()
+
   void shim.ready
     .then(() => {
       if (stopped) return
 
-      let invalidate: (() => void) | undefined
       try {
         // Constructed only once the listener holds a port: the provider's
         // models read the shim origin at construction time.
@@ -426,9 +637,11 @@ export function apply(ctx: Context, rawConfig: Config): void {
           store,
           catalog,
           enabledModels,
+          contextWindows: () => contextWindowStore.get(),
+          modelOverrides: modelContextOverrides,
           resolveAttachments: () => ctx.get('attachments'),
         })
-        invalidate = codebuddy.invalidate
+        refreshProvider = codebuddy.invalidate
 
         let releaseAdapter: (() => void) | undefined
         let releaseDirectory: (() => void) | undefined
@@ -475,22 +688,20 @@ export function apply(ctx: Context, rawConfig: Config): void {
       }
 
       void (async () => {
-        try {
-          const credential = await store.current()
-          if (credential === undefined || stopped) return
-          const models = await client.fetchModels(credential)
-          if (stopped) return
-          catalog.set([...models])
-          invalidate?.()
-        } catch (error: unknown) {
-          ctx.logger.warn(
-            'dsh-codebuddy-cli: dynamic model catalog unavailable; serving the static fallback list',
-            error,
-          )
-        }
+        if (stopped) return
+        await accountChanged()
       })()
     })
     .catch((error: unknown) => {
       ctx.logger.error('dsh-codebuddy-cli: loopback endpoint failed to start; provider not registered', error)
+    })
+
+  // Load the caps once, then rebuild the snapshot so the very first picker read
+  // after a restart already carries them. A missing document is normal (no caps
+  // were ever stored) and `load()` treats it as an empty set.
+  void contextWindowStore.load()
+    .then(() => refreshProvider?.())
+    .catch((error: unknown) => {
+      ctx.logger.warn('dsh-codebuddy-cli: stored context lengths unreadable; serving the upstream lengths', error)
     })
 }

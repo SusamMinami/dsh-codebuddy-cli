@@ -17,14 +17,18 @@ import { describe, expect, it } from 'vitest'
  */
 const bundlePath = fileURLToPath(new URL('../lib/client.js', import.meta.url))
 
-let bundle: string | undefined
+let loaded: string | undefined
 try {
-  bundle = readFileSync(bundlePath, 'utf8')
+  loaded = readFileSync(bundlePath, 'utf8')
 } catch {
-  bundle = undefined
+  loaded = undefined
 }
 
-const maybe = bundle === undefined ? describe.skip : describe
+const maybe = loaded === undefined ? describe.skip : describe
+
+// Narrow once: the suite is skipped when the bundle is missing, so every body
+// below reads it as the `string` it already is.
+const bundle = loaded ?? ''
 
 maybe('built client bundle slot + icon contract', () => {
   it('no longer registers the retired settings.plugins.tab (#14)', () => {
@@ -136,13 +140,11 @@ maybe('built client bundle slot + icon contract', () => {
     expect(bundle).not.toMatch(/IconChevronDownOutlineRegular\d+/)
   })
 
-  it('gates the dock row on the setting instead of hiding it unconditionally', () => {
-    // The dock shares a flex line with the host's session-stats strip, so an
-    // extra row on a foreign provider can squeeze the rounds/token segments into
-    // ellipsis (#6). The row must stay visible by default and bail out only when
-    // the operator turned it off — a hardcoded `!codeBuddy` return would silently
-    // remove the provider name the reporter asked to keep.
-    expect(bundle).toMatch(/if \(!codeBuddy && !showOnOtherProviders\)/)
+  it('hides the dock only when the operator selects no segments', () => {
+    // The current segment selection supersedes the old foreign-provider switch.
+    // Verify the built artifact preserves both the default and explicit empty.
+    expect(bundle).toMatch(/const configured = dockSegments \?\? DEFAULT_DOCK_SEGMENTS/)
+    expect(bundle).toMatch(/if \(configured\.length === 0\) return null/)
     expect(bundle).not.toMatch(/if \(!codeBuddy\)\s*return null/)
   })
 

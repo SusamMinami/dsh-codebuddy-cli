@@ -4,7 +4,6 @@ import { PiAiAdapter } from "@deepseek-ai/dsh-llm-pi-ai";
 import { Context } from "@deepseek-ai/cordis";
 import { SettingsNamespace } from "@deepseek-ai/dsh-settings";
 import { AttachmentStore } from "@deepseek-ai/dsh-attachment";
-//#region src/status-paths.d.ts
 /**
  * One piece of the composer credit line.
  *
@@ -26,8 +25,6 @@ interface CodeBuddyCheckInOutcome {
   status: CodeBuddyCheckInStatus;
   message: string;
 }
-//#endregion
-//#region src/client-identity.d.ts
 /**
  * CodeBuddy client identity: the headers the upstream uses to attribute a
  * request to a client product and version.
@@ -123,8 +120,6 @@ declare function clientIdentityHeaders(identity: CodeBuddyClientIdentity): Recor
  * @returns the resolved identity.
  */
 declare function resolveClientIdentity(explicitPath?: string): Promise<CodeBuddyClientIdentity>;
-//#endregion
-//#region src/upstream.d.ts
 /** CodeBuddy region selected by the credential's login domain. */
 type CodeBuddyRegion = 'cn' | 'global';
 /** Upstream failure classes the shim maps onto distinct HTTP answers. */
@@ -358,8 +353,37 @@ declare class CodeBuddyUpstreamClient {
    */
   checkIn(credential: CodeBuddyCredential): Promise<CodeBuddyCheckInOutcome>;
 }
-//#endregion
-//#region src/account-store.d.ts
+type TraeEdition = 'cn' | 'sg' | 'solo' | 'solo-sg';
+interface TraeCredential {
+  accessToken: string;
+  refreshToken?: string;
+  userId: string;
+  accountName?: string;
+  /**
+   * Trae tenant this account belongs to (`account.tenant_id`, e.g. `272193024`
+   * for a `tob_online` enterprise), absent for a personal account.
+   *
+   * This is what decides whether the ENTERPRISE pool can serve the account at
+   * all. The tenant gateway accepts any CN token for its DIRECTORY read — a
+   * personal account gets the full 49-model roster back — so "the roster
+   * loaded" proves nothing about billing rights. Its chat endpoint is what
+   * refuses: a personal account answers `4019` (risk control), a tenant account
+   * streams normally. Because the two are indistinguishable from the roster,
+   * the account list itself has to carry the flag.
+   */
+  tenantId?: string;
+  host: string;
+  /**
+   * Region claim from the decrypted storage document (`userRegion.region`,
+   * 'CN' | 'SG', possibly lowercase). Drives the routing bucket together with
+   * `host`; see `regionOfCredential`.
+   */
+  userRegion?: string;
+  expiresAtMs: number;
+  refreshExpiresAtMs?: number;
+  edition: TraeEdition;
+  source: 'desktop' | 'dsh' | 'cli';
+}
 /** Current on-disk format version; readers reject others. */
 declare const ACCOUNTS_FORMAT_VERSION = 1;
 /** On-disk shape of the accounts document. */
@@ -372,6 +396,9 @@ interface AccountsDocument {
 }
 /** One stored account as it appears on disk. */
 interface StoredAccount {
+  provider?: 'codebuddy-cli' | 'trae';
+  trae?: TraeCredential;
+  enabledModels?: string[] | null;
   /** Stable client-side id for this account (uuid or similar). */
   id: string;
   /** Upstream user id. */
@@ -399,6 +426,7 @@ interface StoredAccount {
 }
 /** Read-only summary of one account for status display. */
 interface AccountSummary {
+  provider?: 'codebuddy-cli' | 'trae';
   id: string;
   uid: string;
   nickname?: string;
@@ -434,6 +462,9 @@ declare class AccountStore {
   activeCredential(): Promise<CodeBuddyCredential | undefined>;
   /** Get a specific account's stored credential. */
   credentialFor(id: string): Promise<CodeBuddyCredential | undefined>;
+  /** Persist a TRAE refresh without touching another account's tokens. */
+  updateTrae(id: string, credential: TraeCredential): Promise<void>;
+  setModels(id: string, ids: string[] | null): Promise<void>;
   /** Update a stored account's tokens (after a refresh). */
   updateTokens(id: string, tokens: {
     accessToken: string;
@@ -449,8 +480,6 @@ declare class AccountStore {
   /** Convert a stored account to a CodeBuddyCredential. */
   private toCredential;
 }
-//#endregion
-//#region src/auth.d.ts
 /** Normalized CodeBuddy credential, timestamps in epoch milliseconds. */
 interface CodeBuddyCredential {
   accessToken: string;
@@ -569,8 +598,6 @@ declare class CodeBuddyCredentialStore {
   /** Whether any auth-directory candidate yields a credential; diagnostics only. */
   cliFilePresent(): Promise<boolean>;
 }
-//#endregion
-//#region src/catalog.d.ts
 /** One model entry the adapter exposes. */
 type CodeBuddyModelInfo = CodeBuddyUpstreamModel;
 /**
@@ -589,8 +616,17 @@ declare const FALLBACK_CODEBUDDY_MODELS: readonly CodeBuddyModelInfo[];
 /** Mutable catalog shared by the shim's `/v1/models` and the adapter. */
 declare class CodeBuddyCatalog {
   private models;
+  private loadedFromUpstream;
   /** Current entries; the fallback list until the upstream answer lands. */
   current(): readonly CodeBuddyModelInfo[];
+  /**
+   * Whether the current list came from upstream at least once.
+   *
+   * The status document uses this to hide the model roster until a real answer
+   * arrives: the built-in list is a dispatch fallback, not a claim about what
+   * the account can currently use.
+   */
+  get loaded(): boolean;
   /** Replace the list; callers invalidate their adapter snapshot after this. */
   set(models: readonly CodeBuddyModelInfo[]): void;
 }
@@ -615,8 +651,6 @@ declare class CodeBuddyCatalog {
  * @returns the models the picker should offer, in catalog order.
  */
 declare function filterEnabledModels(models: readonly CodeBuddyModelInfo[], enabled: readonly string[] | undefined): readonly CodeBuddyModelInfo[];
-//#endregion
-//#region src/shim.d.ts
 /** Minimal logger surface the plugin context already provides. */
 interface ShimLogger {
   warn(...args: unknown[]): void;
@@ -650,8 +684,6 @@ interface CodeBuddyShimOptions {
  * is the boundary, and the upstream credential comes from the store alone.
  */
 declare function createCodeBuddyShim(options: CodeBuddyShimOptions): CodeBuddyShim;
-//#endregion
-//#region src/adapter.d.ts
 /** Provider route this bundle owns. */
 declare const CODEBUDDY_PROVIDER = "codebuddy-cli";
 /** Provider idle ceiling while one stream read is outstanding. */
@@ -668,6 +700,20 @@ interface CodeBuddyAdapterOptions {
    * picker read without re-registering the provider.
    */
   enabledModels?: () => readonly string[] | undefined;
+  /**
+   * Read the user's per-model local context caps at call time, keyed by model id.
+   * Read live for the same reason as {@link enabledModels}: a cap edited in the
+   * card applies to the next picker read. See {@link downwardContextWindow} —
+   * a cap only ever narrows a model, and it only moves the harness's own
+   * compaction thresholds.
+   */
+  contextWindows?: () => Readonly<Record<string, number>> | undefined;
+  /**
+   * Read per-model caps fixed by the plugin config (`modelOverrides`).
+   * Precedence over {@link contextWindows}: the config field is the settings
+   * document's own value, while the cap file backs the card's editor.
+   */
+  modelOverrides?: () => Readonly<Record<string, number>> | undefined;
   /** Resolve the durable attachment service at request time, when present. */
   resolveAttachments?: () => AttachmentStore | undefined;
 }
@@ -683,8 +729,71 @@ interface CodeBuddyAdapter {
  * ephemeral port applies from the first snapshot after startup.
  */
 declare function createCodeBuddyAdapter(options: CodeBuddyAdapterOptions): CodeBuddyAdapter;
-//#endregion
-//#region src/host-heartbeat.d.ts
+/**
+ * Per-model local context caps for the CodeBuddy route.
+ *
+ * These values are *narrowings*, never widenings: CodeBuddy declares the context
+ * length its route accepts, and the plugin may only advertise something smaller
+ * to the harness. The harness derives its compaction thresholds from the length
+ * it sees as `contextWindow`, so a cap changes the point at which the harness
+ * compacts a conversation — it changes nothing about what the upstream accepts
+ * (requests still traverse CodeBuddy at their full size).
+ *
+ * Lifetime and storage:
+ *
+ * - Loaded once at startup so the first picker read after a restart already
+ *   carries the caps.
+ * - `get()` is synchronous and answers from memory: the adapter's `buildModels`
+ *   runs on every `getModels()` call (the picker and the compaction path both go
+ *   through it), so the read must not wait on the filesystem.
+ * - `set()` writes under the shared lock and only then swaps the in-memory map,
+ *   so a failed write can never leave the process advertising a cap it did not
+ *   persist.
+ *
+ * The file lives beside the account store under `$DSH_HOME` rather than in the
+ * plugin's settings section: the schema there has no array-of-object field that
+ * could carry per-model entries without exposing them to the generated form.
+ *
+ * @module dsh-codebuddy-cli/context-window-store
+ */
+/** Basename of the caps document inside the Harness home. */
+declare const CODEBUDDY_CONTEXT_WINDOWS_FILENAME = "codebuddy-context-windows.json";
+/** Stored caps, keyed by model id. */
+type Caps = Record<string, number>;
+/** Path of the caps document. */
+declare function codebuddyContextWindowsPath(): string;
+/**
+ * The caps store.
+ *
+ * One instance per plugin apply; the path is injectable so tests can point at a
+ * temporary directory instead of the real `$DSH_HOME`.
+ */
+declare class CodeBuddyContextWindowStore {
+  private readonly path;
+  private caps;
+  constructor(path?: string);
+  /** Current caps, in memory. Synchronous by design; see the module comment. */
+  get(): Readonly<Caps>;
+  /**
+   * Load the document once. A missing file is the normal first run and yields an
+   * empty set; a damaged one is reported the same way (every entry is dropped),
+   * because refusing to start over a display preference would trade a visible
+   * feature for a crash.
+   */
+  load(): Promise<void>;
+  /**
+   * Persist one model's cap, or drop it with `null`.
+   *
+   * The write re-reads the document under the lock and merges into it, so a
+   * concurrent process (or an edit made while the process was running) keeps its
+   * entries. The in-memory map is replaced only after the write lands.
+   *
+   * @param model - model id the cap applies to.
+   * @param window - tokens, or `null` to advertise the upstream length again.
+   * @returns the caps now in effect.
+   */
+  set(model: string, window: number | null): Promise<Readonly<Caps>>;
+}
 /**
  * Host-side heartbeat: a small JSON file written under `$DSH_HOME` once the
  * `codebuddy` provider is registered. The status CLI reads it to report
@@ -748,8 +857,6 @@ declare function processStartTimeMs(pid: number): number | undefined;
  * (e.g. unsupported platform) the check degrades to plain PID liveness.
  */
 declare function isHeartbeatProcessAlive(heartbeat: CodeBuddyHostHeartbeat): boolean;
-//#endregion
-//#region src/index.d.ts
 /** Stable Cordis plugin name. */
 declare const name = "llm-codebuddy-cli";
 /** The model registry required before the provider can register. */
@@ -833,6 +940,30 @@ interface Config {
   showSidebarPanel?: boolean;
   /** Whether the Plugins page shows the bundle/row configuration for this plugin. */
   showPluginsConfig?: boolean;
+  /**
+   * Per-model overrides merged on top of the live CodeBuddy catalog.
+   *
+   * The Host's model page persists only fields the schema declares, so a
+   * narrower `contextWindow` lives here (issue #19). A value above the
+   * catalog length is never applied: the upstream route rejects the extra
+   * tokens, and advertising them would only make the harness plan a window it
+   * cannot serve (see `downwardContextWindow`). The card's own editor writes
+   * the local cap file instead; a config value wins over that file.
+   */
+  modelOverrides?: Record<string, {
+    contextWindow?: number;
+  }>;
+  /**
+   * Whether the host signs every stored account in once per day.
+   *
+   * Stored in the settings document rather than the card so the schedule
+   * survives a restart and stays editable outside the card. The scheduler runs
+   * only while DSH is up; a launch that misses the configured minute catches up
+   * on the next launch of the same day.
+   */
+  autoCheckIn?: boolean;
+  /** Local wall-clock `HH:mm` for that daily check-in. */
+  autoCheckInTime?: string;
 }
 /**
  * The plugin's configuration schema.
@@ -856,5 +987,4 @@ declare const Config: z<Config>;
  * upstream never leaves the provider empty.
  */
 declare function apply(ctx: Context, rawConfig: Config): void;
-//#endregion
-export { CODEBUDDY_AUTH_FILENAME, CODEBUDDY_AUTH_FILE_ENV, CODEBUDDY_HOST_HEARTBEAT_FILENAME, CODEBUDDY_IDE_NAME, CODEBUDDY_IDE_TYPE, CODEBUDDY_PROVIDER, CODEBUDDY_SETTINGS_NS, CODEBUDDY_STREAM_IDLE_TIMEOUT_MS, CODEBUDDY_UNKNOWN_VERSION, type CodeBuddyAdapter, type CodeBuddyAuthStatus, CodeBuddyCatalog, type CodeBuddyChatResult, type CodeBuddyClientIdentity, type CodeBuddyCredential, CodeBuddyCredentialStore, type CodeBuddyCreditAccount, type CodeBuddyCredits, type CodeBuddyEffort, type CodeBuddyHostHeartbeat, type CodeBuddyModelBilling, type CodeBuddyModelInfo, type CodeBuddyModelReasoning, type CodeBuddyRefreshOutcome, type CodeBuddyShim, CodeBuddyUpstreamClient, type CodeBuddyUpstreamModel, type CodeBuddyUsageDaily, type CodeBuddyUsageRow, type CodeBuddyUsageStats, Config, DEFAULT_DOCK_SEGMENTS, DOCK_SEGMENTS, DockSegment, FALLBACK_CODEBUDDY_MODELS, type UpstreamErrorKind, apply, classifyUpstreamError, clearHostHeartbeat, clientIdentityHeaders, codebuddyHostHeartbeatPath, codebuddyOwnAuthPath, createCodeBuddyAdapter, createCodeBuddyShim, defaultAuthDir, defaultAuthDirCandidates, filterEnabledModels, inject, isHeartbeatProcessAlive, name, normalizeCredits, parseCodeBuddyAuth, prepareChatBody, processStartTimeMs, readHostHeartbeat, regionOf, resolveClientIdentity, resolveCodeBuddyCliVersion, userAgentFor };
+export { CODEBUDDY_AUTH_FILENAME, CODEBUDDY_AUTH_FILE_ENV, CODEBUDDY_CONTEXT_WINDOWS_FILENAME, CODEBUDDY_HOST_HEARTBEAT_FILENAME, CODEBUDDY_IDE_NAME, CODEBUDDY_IDE_TYPE, CODEBUDDY_PROVIDER, CODEBUDDY_SETTINGS_NS, CODEBUDDY_STREAM_IDLE_TIMEOUT_MS, CODEBUDDY_UNKNOWN_VERSION, type CodeBuddyAdapter, type CodeBuddyAuthStatus, CodeBuddyCatalog, type CodeBuddyChatResult, type CodeBuddyClientIdentity, CodeBuddyContextWindowStore, type CodeBuddyCredential, CodeBuddyCredentialStore, type CodeBuddyCreditAccount, type CodeBuddyCredits, type CodeBuddyEffort, type CodeBuddyHostHeartbeat, type CodeBuddyModelBilling, type CodeBuddyModelInfo, type CodeBuddyModelReasoning, type CodeBuddyRefreshOutcome, type CodeBuddyShim, CodeBuddyUpstreamClient, type CodeBuddyUpstreamModel, type CodeBuddyUsageDaily, type CodeBuddyUsageRow, type CodeBuddyUsageStats, Config, DEFAULT_DOCK_SEGMENTS, DOCK_SEGMENTS, DockSegment, FALLBACK_CODEBUDDY_MODELS, type UpstreamErrorKind, apply, classifyUpstreamError, clearHostHeartbeat, clientIdentityHeaders, codebuddyContextWindowsPath, codebuddyHostHeartbeatPath, codebuddyOwnAuthPath, createCodeBuddyAdapter, createCodeBuddyShim, defaultAuthDir, defaultAuthDirCandidates, filterEnabledModels, inject, isHeartbeatProcessAlive, name, normalizeCredits, parseCodeBuddyAuth, prepareChatBody, processStartTimeMs, readHostHeartbeat, regionOf, resolveClientIdentity, resolveCodeBuddyCliVersion, userAgentFor };

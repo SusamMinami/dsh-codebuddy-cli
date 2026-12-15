@@ -6,6 +6,14 @@ import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { SettingsNamespace } from '@deepseek-ai/dsh-settings'
 import * as CodeBuddy from '../src/index.ts'
+import { AccountStore } from '../src/account-store.ts'
+
+async function seedLiveAccount(): Promise<void> {
+  await new AccountStore().add({ id: 'live-test', uid: 'test-user', domain: 'www.codebuddy.cn',
+    accessToken: 'local-test-token', refreshToken: 'local-test-refresh', expiresAtMs: Date.now() + 3600_000 })
+  vi.spyOn(CodeBuddy.CodeBuddyUpstreamClient.prototype, 'fetchModels')
+    .mockResolvedValue([...CodeBuddy.FALLBACK_CODEBUDDY_MODELS])
+}
 
 /**
  * Minimal stand-in for the settings service.
@@ -43,12 +51,14 @@ afterEach(async () => {
   if (root !== undefined) await rm(root, { recursive: true, force: true })
   root = undefined
   vi.unstubAllEnvs()
+  vi.restoreAllMocks()
 })
 
 describe('CodeBuddy Host settings integration', () => {
-  it('exposes the provider directory entry, the settings section, and the fallback model list', async () => {
+  it('exposes the provider directory and live account catalog', async () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-codebuddy-cli-settings-'))
     vi.stubEnv('DSH_HOME', root)
+    await seedLiveAccount()
     const ctx = new Context()
     context = ctx
     await ctx.plugin(LlmRuntime)
@@ -72,17 +82,19 @@ describe('CodeBuddy Host settings integration', () => {
     expect(descriptor).toBeDefined()
 
     const models = await ctx.llm.listModels('codebuddy-cli')
-    expect(models.map(model => model.id)).toContain('auto')
-    expect(models.map(model => model.id)).toContain('deepseek-v4-pro')
+    await vi.waitFor(async () => { expect((await ctx.llm.listModels('codebuddy-cli')).length).toBeGreaterThan(0) })
+    const liveModels = await ctx.llm.listModels('codebuddy-cli')
+    expect(liveModels.map(model => model.id)).toContain('auto')
+    expect(liveModels.map(model => model.id)).toContain('deepseek-v4-pro')
     // The fallback catalog tracks the live `cli` roster, including the newer
     // models the CLI offers that older builds lacked.
-    expect(models.map(model => model.id)).toContain('hy4-preview')
-    expect(models.map(model => model.id)).toContain('glm-5.3')
+    expect(liveModels.map(model => model.id)).toContain('hy4-preview')
+    expect(liveModels.map(model => model.id)).toContain('glm-5.3')
 
     // The billing rate rides the display name (and the advisory description)
     // so both the /model popup and the composer seat show it; the id and the
     // request path are untouched by this display-only decoration.
-    const byId = new Map(models.map(model => [model.id, model]))
+    const byId = new Map(liveModels.map(model => [model.id, model]))
     // Since DSH 0.1.2 the composer seat renders the model name only, so both
     // the billing rate and the declared promo badges ride the name itself;
     // description stays untouched everywhere.
@@ -108,7 +120,7 @@ describe('CodeBuddy Host settings integration', () => {
 
     // Image modalities follow the per-model catalog flag (fallback list here):
     // image-capable entries expose `image`, glm-5.1 stays text-only.
-    const modalities = new Map(models.map(model => [model.id, model.inputModalities]))
+    const modalities = new Map(liveModels.map(model => [model.id, model.inputModalities]))
     expect(modalities.get('auto')).toContain('image')
     expect(modalities.get('glm-5.1')).toEqual(['text'])
 
@@ -121,6 +133,7 @@ describe('CodeBuddy Host settings integration', () => {
   it('narrows the offered model list to the enabled selection while dispatch stays whole', async () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-codebuddy-cli-models-'))
     vi.stubEnv('DSH_HOME', root)
+    await seedLiveAccount()
     const ctx = new Context()
     context = ctx
     await ctx.plugin(LlmRuntime)
@@ -133,7 +146,7 @@ describe('CodeBuddy Host settings integration', () => {
 
     // Out of the box every model is offered.
     const before = await ctx.llm.listModels('codebuddy-cli')
-    expect(before.length).toBe(CodeBuddy.FALLBACK_CODEBUDDY_MODELS.length)
+    await vi.waitFor(async () => { expect((await ctx.llm.listModels('codebuddy-cli')).length).toBe(CodeBuddy.FALLBACK_CODEBUDDY_MODELS.length) })
 
     // A stored selection narrows the picker, live — no re-registration.
     await ctx.settings.update(CodeBuddy.CODEBUDDY_SETTINGS_NS, { enabledModels: ['glm-5.3', 'hy4-preview'] })

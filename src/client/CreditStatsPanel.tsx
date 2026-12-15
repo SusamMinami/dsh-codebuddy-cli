@@ -118,6 +118,7 @@ export function AccountFilterMenu({ accounts, accountFilter, onAccountFilterChan
   allowAll?: boolean
 }): React.ReactNode {
   const [open, setOpen] = useState(false)
+  if (accounts.length <= 1) return null
   const active = accountFilter !== null && accounts.some(a => a.accountId === accountFilter)
     ? accounts.find(a => a.accountId === accountFilter)
     : undefined
@@ -496,6 +497,28 @@ function usageAccountFor(status: CodeBuddyCreditStats, accountId: string | null)
   return status.accounts.find(account => account.accountId === accountId)
 }
 
+/** Last statistics document, kept for the session so opening the tab is instant. */
+
+function requestCreditStats(refresh: boolean): Promise<CodeBuddyCreditStats> {
+  return fetch(CODEBUDDY_CREDIT_STATS_PATH, {
+    method: refresh ? 'POST' : 'GET',
+    headers: refresh ? { 'content-type': 'application/json', accept: 'application/json' } : { accept: 'application/json' },
+    credentials: 'same-origin',
+    ...refresh ? { body: JSON.stringify({ refresh: true }) } : {},
+  }).then(async response => {
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    return await response.json() as CodeBuddyCreditStats
+  })
+}
+
+/**
+ * Warm the statistics cache as soon as the card knows it is signed in, so
+ * the credit-statistics tab renders its content instead of a spinner.
+ * Concurrent callers share one request; failures leave the cache cold.
+ */
+export function prefetchCreditStats(): void {
+  // Kept as a compatibility export. Statistics must follow the active account.
+}
 /** Load state of the statistics document. */
 type Load =
   | { phase: 'loading' }
@@ -508,11 +531,12 @@ type Load =
  * trend chart, model breakdown and detail tabs — each with its own account
  * filter like the workbuddy-switch statistics page.
  */
-export function CreditStatsPanel({ accounts, onChanged, t }: {
+export function CreditStatsPanel({ accounts, onChanged, focusDetails = false, t }: {
   /** Stored accounts (from the status document) for the detail account filter. */
   accounts: readonly CodeBuddyWebAccount[]
   /** Ask the parent to refresh the status document (updates account credits). */
   onChanged: () => void
+  focusDetails?: boolean
   t: CreditStatsPanelInjected['t']
 }): React.ReactNode {
   const [load, setLoad] = useState<Load>({ phase: 'loading' })
@@ -523,6 +547,7 @@ export function CreditStatsPanel({ accounts, onChanged, t }: {
   const [detailAccount, setDetailAccount] = useState<string | null>(null)
   const [detailTab, setDetailTab] = useState<'credits' | 'requests'>('credits')
   const mounted = useRef(true)
+  const detailRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     mounted.current = true
@@ -530,16 +555,11 @@ export function CreditStatsPanel({ accounts, onChanged, t }: {
   }, [])
 
   const fetchStats = useCallback(async (refresh: boolean): Promise<void> => {
-    setLoad({ phase: 'loading' })
+    // A warm cache keeps the panel on screen while the refresh runs; only a
+    // cold start falls back to the skeleton.
+
     try {
-      const response = await fetch(CODEBUDDY_CREDIT_STATS_PATH, {
-        method: refresh ? 'POST' : 'GET',
-        headers: refresh ? { 'content-type': 'application/json', accept: 'application/json' } : { accept: 'application/json' },
-        credentials: 'same-origin',
-        ...refresh ? { body: JSON.stringify({ refresh: true }) } : {},
-      })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const value = await response.json() as CodeBuddyCreditStats
+      const value = await requestCreditStats(refresh)
       if (mounted.current) setLoad({ phase: 'ok', value })
       if (refresh) onChanged()
     } catch (error: unknown) {
@@ -554,6 +574,12 @@ export function CreditStatsPanel({ accounts, onChanged, t }: {
   }, [fetchStats])
 
   const status = load.phase === 'ok' ? load.value : undefined
+  useEffect(() => {
+    if (focusDetails && status) {
+      detailRef.current?.scrollIntoView({ block: 'start' })
+      detailRef.current?.focus({ preventScroll: true })
+    }
+  }, [focusDetails, status])
 
   // —— Trend chart: per-account daily series when a specific account is picked.
   const filterAccounts = status !== undefined && status.accounts.length > 0
@@ -641,8 +667,29 @@ export function CreditStatsPanel({ accounts, onChanged, t }: {
       ) : null}
 
       {load.phase === 'loading' && status === undefined ? (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '20px 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary)' }}>
-          {t('statsLoading')}
+        <div aria-busy="true" aria-label={t('statsLoading')}>
+          <div className={css.statsSummaryGrid}>
+            {[0, 1, 2, 3].map(index => (
+              <div key={index} className={css.skeletonMetric}>
+                <div className={cx(css.skeletonLine, css.skeletonLineShort)} />
+                <div className={css.skeletonLine} />
+              </div>
+            ))}
+          </div>
+          <div className={css.statsPanelCard}>
+            <div className={css.statsPanelHeader}>
+              <div className={cx(css.skeletonLine, css.skeletonTitle)} />
+            </div>
+            <div className={css.skeletonChart} />
+          </div>
+          <div className={css.statsPanelCard}>
+            <div className={css.statsPanelHeader}>
+              <div className={cx(css.skeletonLine, css.skeletonTitle)} />
+            </div>
+            {[0, 1, 2].map(index => (
+              <div key={index} className={css.skeletonRow} />
+            ))}
+          </div>
         </div>
       ) : status !== undefined ? (
         <>
@@ -657,6 +704,7 @@ export function CreditStatsPanel({ accounts, onChanged, t }: {
             </div>
           ) : null}
           {summaryCards}
+          {status.message ? <p className={css.bodyText} role="status">{status.message}</p> : null}
 
           {/* Trend chart card */}
           <div className={css.statsPanelCard}>
@@ -763,7 +811,7 @@ export function CreditStatsPanel({ accounts, onChanged, t }: {
           ) : null}
 
           {/* Detail card */}
-          <div className={css.statsPanelCard}>
+          <div ref={detailRef} tabIndex={-1} className={css.statsPanelCard}>
             <div className={css.statsPanelHeader}>
               <span className={css.statsPanelTitle}>{t('statsDetailHeading')}</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

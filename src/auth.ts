@@ -391,6 +391,8 @@ export class CodeBuddyCredentialStore {
     // the plugin should serve. Falls through to the CLI/own path when no
     // account is active (preserving the original single-account behavior).
     if (this.accountStore !== undefined) {
+      const document = await this.accountStore.read()
+      if (document.activeId && document.accounts[document.activeId]?.provider === 'trae') return undefined
       const active = await this.accountStore.activeCredential()
       if (active !== undefined) return active
     }

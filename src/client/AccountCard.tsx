@@ -76,14 +76,6 @@ function formatExpiry(expireAtMs: number | undefined): string {
   return `${mm}/${dd}`
 }
 
-/** Format a full date for the packages dialog. */
-function formatFullDate(expireAtMs: number | undefined): string {
-  if (expireAtMs === undefined) return ''
-  const date = new Date(expireAtMs)
-  if (Number.isNaN(date.getTime())) return ''
-  return `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`
-}
-
 /** Resource packages with remaining > 0, sorted by expiry (earliest first). */
 function usableResources(credits: CodeBuddyWebCredits | undefined) {
   if (credits === undefined) return []
@@ -161,12 +153,12 @@ function Chip({ tone, children }: { tone: 'neutral' | 'success' | 'warning' | 'd
 }
 
 /** Account card component. */
-function AccountCard({ account, onChanged, t }: {
+function AccountCard({ account, onChanged, onViewCredits, t }: {
   account: CodeBuddyWebAccount
   onChanged: () => void
+  onViewCredits: (account: CodeBuddyWebAccount) => Promise<void>
   t: AccountCardInjected['t']
 }): React.ReactNode {
-  const [resourcesOpen, setResourcesOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuError, setMenuError] = useState<string | undefined>(undefined)
@@ -176,7 +168,6 @@ function AccountCard({ account, onChanged, t }: {
   const expired = account.expiresAtMs > 0 && account.expiresAtMs < Date.now()
   const resources = usableResources(account.credits)
   const visible = resources.slice(0, 2)
-  const all = resources
   const avatarStyle: CSSProperties = { background: avatarTone(name), color: 'var(--dsw-alias-label-primary)' }
 
   useEffect(() => {
@@ -251,8 +242,9 @@ function AccountCard({ account, onChanged, t }: {
         <div style={{ minWidth: 0, flex: 1 }}>
           <h3 className={css.accountCardName} title={name}>{name}</h3>
           <div className={css.accountCardChips}>
+            <Chip tone="neutral">{account.provider === 'trae' ? 'TRAE' : 'CodeBuddy'}</Chip>
             {account.checkedInToday === true ? (
-              <Chip tone="success">{t('accountCardCheckedIn')}</Chip>
+              <Chip tone="success">{account.checkInMessage ?? t('accountCardCheckedIn')}</Chip>
             ) : account.checkedInToday === false ? (
               <Chip tone="neutral">{t('accountCardNotCheckedIn')}</Chip>
             ) : null}
@@ -337,8 +329,12 @@ function AccountCard({ account, onChanged, t }: {
                 )) : <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>{t('accountCardNoCredit')}</div>}
               </div>
             </div>
-            {all.length > 2 ? (
-              <button type="button" className={css.accountCardViewAll} onClick={() => { setResourcesOpen(true) }}>
+            {resources.length > 0 ? (
+              <button type="button" className={css.accountCardViewAll} disabled={busy} onClick={() => {
+                setBusy(true)
+                void onViewCredits(account).catch(cause => { setMenuError(cause instanceof Error ? cause.message : t('requestFailed')) })
+                  .finally(() => { if (mounted.current) setBusy(false) })
+              }}>
                 {t('accountCardViewAll')} →
               </button>
             ) : null}
@@ -374,56 +370,6 @@ function AccountCard({ account, onChanged, t }: {
         )}
       </footer>
 
-      {resourcesOpen ? (
-        <div style={dialogBackdropStyle} onClick={() => { setResourcesOpen(false) }}>
-          <div style={dialogStyle} role="dialog" aria-label={t('accountCardAllPackages')} onClick={event => event.stopPropagation()}>
-            <h3 style={{ margin: '0 0 4px', fontSize: 14, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' }}>
-              {t('accountCardAllPackages')}
-            </h3>
-            <p style={{ margin: '0 0 12px', fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
-              {t('accountCardPackagesOf', { name, count: String(all.length) })}
-            </p>
-            {all.length === 0 ? (
-              <div style={{ padding: '12px 0', textAlign: 'center', fontSize: 13, color: 'var(--dsw-alias-label-secondary)' }}>
-                {t('accountCardNoCredit')}
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '60vh', overflowY: 'auto' }}>
-                {all.map((resource, index) => {
-                  const percent = resource.total > 0 ? Math.max(0, Math.min(100, (resource.remain / resource.total) * 100)) : 0
-                  const expiryText = resource.expired
-                    ? t('accountCardExpired')
-                    : resource.expiringSoon
-                      ? t('accountCardExpiresIn7d')
-                      : resource.expireAtMs !== undefined
-                        ? t('accountCardExpiresAt', { date: formatFullDate(resource.expireAtMs) })
-                        : t('accountCardLongLived')
-                  return (
-                    <div key={`${resource.packageName}-${String(index)}`}>
-                      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--dsw-alias-label-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{resource.packageName}</div>
-                          <div style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 2 }}>{expiryText}</div>
-                        </div>
-                        <div style={{ flex: 'none', textAlign: 'right', fontSize: 12 }}>
-                          <div style={{ fontWeight: 500, color: 'var(--dsw-alias-label-primary)' }}>{formatNumber(resource.remain)} / {formatNumber(resource.total)}</div>
-                          <div style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 2 }}>{t('accountCardUsed', { used: formatNumber(resource.used) })}</div>
-                        </div>
-                      </div>
-                      <div className={css.progressTrack} style={{ marginTop: 6 }}>
-                        <div className={css.progressFill} style={{ width: `${percent}%` }} />
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-            <button type="button" className={css.choiceSave} style={{ marginTop: 14 }} onClick={() => { setResourcesOpen(false) }}>
-              {t('collapse')}
-            </button>
-          </div>
-        </div>
-      ) : null}
     </article>
   )
 }
@@ -433,18 +379,6 @@ const menuItemStyle: CSSProperties = {
   display: 'flex', alignItems: 'center', gap: 6, width: '100%', padding: '5px 8px',
   borderRadius: 6, fontSize: 12, color: 'var(--dsw-alias-label-secondary)', textAlign: 'left',
 }
-const dialogBackdropStyle: CSSProperties = {
-  position: 'fixed', inset: 0, zIndex: 1000,
-  background: 'rgba(0,0,0,0.4)',
-  display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24,
-}
-const dialogStyle: CSSProperties = {
-  boxSizing: 'border-box', width: 'min(440px, 100%)', padding: 18, borderRadius: 14,
-  background: 'var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, #fff))',
-  boxShadow: 'var(--dsw-elevation-prominent, 0 8px 24px rgba(0,0,0,0.16))',
-  fontSize: 12, lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)',
-}
-
 /** Format an epoch-ms time as `HH:MM`. */
 function formatTime(ms: number): string {
   const date = new Date(ms)
@@ -453,12 +387,15 @@ function formatTime(ms: number): string {
 }
 
 /** The account grid: a "sign in" button plus one card per stored account. */
-export function AccountCards({ accounts, onChanged, t }: {
+export function AccountCards({ accounts, onChanged, onViewCredits, footer, t }: {
   accounts: readonly CodeBuddyWebAccount[]
   onChanged: () => void
+  onViewCredits: (account: CodeBuddyWebAccount) => Promise<void>
+  footer?: React.ReactNode
   t: AccountCardInjected['t']
 }): React.ReactNode {
   const [loginState, setLoginState] = useState<{ phase: 'idle' } | { phase: 'starting' } | { phase: 'polling'; authUrl: string; state: string } | { phase: 'done'; error?: string }>({ phase: 'idle' })
+  const [loginProvider, setLoginProvider] = useState<'codebuddy-cli' | 'trae'>('codebuddy-cli')
   const [importOpen, setImportOpen] = useState(false)
   const [importState, setImportState] = useState<
     { phase: 'idle' } | { phase: 'busy' } | { phase: 'done'; error?: string }
@@ -519,9 +456,14 @@ export function AccountCards({ accounts, onChanged, t }: {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         credentials: 'same-origin',
-        body: '{}',
+        body: JSON.stringify({ provider: loginProvider }),
       })
       const body = await response.json().catch(() => undefined) as CodeBuddyLoginStartResult | undefined
+      if (response.ok && body?.ok && body.account) {
+        setLoginState({ phase: 'idle' })
+        onChanged()
+        return
+      }
       if (body === undefined || !body.ok || body.authUrl === undefined || body.state === undefined) {
         const error = body?.error ?? `HTTP ${response.status}`
         setLoginState({ phase: 'done', error: t('accountLoginFailed', { message: error }) })
@@ -587,33 +529,28 @@ export function AccountCards({ accounts, onChanged, t }: {
 
   return (
     <div>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-        <p className={css.bodyText} style={{ margin: 0 }}>{t('accountPanelHint')}</p>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className={css.refresh}
-            onClick={() => {
-              setImportOpen(open => !open)
-              setImportState({ phase: 'idle' })
-            }}
-          >
-            {t('accountImportOpen')}
+      {loginState.phase === 'polling' ? (
+        <p className={css.bodyText} style={{ marginTop: 6 }}>
+          {t('accountLoginPolling')}{' '}
+          <button type="button" className={css.refresh} style={{ padding: '2px 8px' }} onClick={() => { window.open(loginState.authUrl, '_blank', 'noopener') }}>
+            {t('accountLoginOpen')}
           </button>
-          <button
-            type="button"
-            className={css.choiceSave}
-            disabled={loginState.phase === 'starting' || loginState.phase === 'polling'}
-            onClick={() => { void startLogin() }}
-          >
-            {loginState.phase === 'starting'
-              ? t('accountLoginStarting')
-              : loginState.phase === 'polling'
-                ? t('accountLoginPolling')
-                : t('accountCardAdd')}
-          </button>
+        </p>
+      ) : null}
+      {loginState.phase === 'done' && loginState.error !== undefined ? (
+        <p className={css.bodyError} style={{ marginTop: 6 }}>{loginState.error}</p>
+      ) : null}
+      {accounts.length === 0 ? (
+        <div style={{ marginTop: 12, padding: '20px 12px', textAlign: 'center', borderRadius: 12, border: '0.5px dashed var(--dsw-alias-border-l3)', fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
+          {t('accountCardNoAccounts')}
         </div>
-      </div>
+      ) : (
+        <div className={css.accountGrid}>
+          {accounts.map(account => (
+            <AccountCard key={account.id} account={account} onChanged={onChanged} onViewCredits={onViewCredits} t={t} />
+          ))}
+        </div>
+      )}
       {importOpen ? (
         <div
           className={css.bodyBlock}
@@ -719,28 +656,40 @@ export function AccountCards({ accounts, onChanged, t }: {
           <p className={css.bodyText} style={{ marginTop: 6, opacity: 0.75 }}>{t('accountImportStoredNote')}</p>
         </div>
       ) : null}
-      {loginState.phase === 'polling' ? (
-        <p className={css.bodyText} style={{ marginTop: 6 }}>
-          {t('accountLoginPolling')}{' '}
-          <button type="button" className={css.refresh} style={{ padding: '2px 8px' }} onClick={() => { window.open(loginState.authUrl, '_blank', 'noopener') }}>
-            {t('accountLoginOpen')}
+      <div className={css.fabRow} style={{ marginTop: 12 }}>
+        <span className={css.fabActions}>
+          <button
+            type="button"
+            className={css.fabAction}
+            onClick={() => {
+              setImportOpen(open => !open)
+              setImportState({ phase: 'idle' })
+            }}
+          >
+            {t('accountImportOpen')}
           </button>
-        </p>
-      ) : null}
-      {loginState.phase === 'done' && loginState.error !== undefined ? (
-        <p className={css.bodyError} style={{ marginTop: 6 }}>{loginState.error}</p>
-      ) : null}
-      {accounts.length === 0 ? (
-        <div style={{ marginTop: 12, padding: '20px 12px', textAlign: 'center', borderRadius: 12, border: '0.5px dashed var(--dsw-alias-border-l3)', fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
-          {t('accountCardNoAccounts')}
-        </div>
-      ) : (
-        <div className={css.accountGrid}>
-          {accounts.map(account => (
-            <AccountCard key={account.id} account={account} onChanged={onChanged} t={t} />
-          ))}
-        </div>
-      )}
+          <select aria-label="登录账号来源" value={loginProvider}
+            disabled={loginState.phase === 'starting' || loginState.phase === 'polling'}
+            onChange={event => setLoginProvider(event.target.value as 'codebuddy-cli' | 'trae')}
+            className={css.fabAction}>
+            <option value="codebuddy-cli">CodeBuddy</option>
+            <option value="trae">TRAE 国内版</option>
+          </select>
+          <button
+            type="button"
+            className={css.fabAction}
+            disabled={loginState.phase === 'starting' || loginState.phase === 'polling'}
+            onClick={() => { void startLogin() }}
+          >
+            {loginState.phase === 'starting'
+              ? t('accountLoginStarting')
+              : loginState.phase === 'polling'
+                ? t('accountLoginPolling')
+                : loginProvider === 'trae' ? '添加 TRAE 账号' : t('accountCardAdd')}
+          </button>
+        </span>
+        {footer === undefined ? null : <span className={css.fabSlot}>{footer}</span>}
+      </div>
     </div>
   )
 }
